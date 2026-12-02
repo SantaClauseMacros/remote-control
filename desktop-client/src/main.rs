@@ -255,7 +255,12 @@ async fn run_session(
                     tracing::warn!(%reason, "host ended the session");
                     break;
                 }
-                Ok(HostMessage::Notice(n)) => tracing::info!(%n, "host notice"),
+                Ok(HostMessage::Notice(n)) => {
+                    tracing::info!(%n, "host notice");
+                    // The viewer has no message area, so show it in the title bar
+                    // (a missing controller driver is the one that matters).
+                    viewer::set_title(&format!("Remote Control - {n}"));
+                }
                 Ok(HostMessage::CursorCaptured(on)) => viewer::set_captured(on),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "bad host message"),

@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     HBRUSH, HDC, PAINTSTRUCT, SRCCOPY, STRETCH_HALFTONE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -47,6 +48,80 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// turning mouse motion into relative deltas (only while focused).
 static CLIPPED: AtomicBool = AtomicBool::new(false);
 const WM_APP_CAPTURE: u32 = WM_APP + 1;
+/// Tells the controller thread to stop (the window closed).
+static PAD_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Forward the first Xbox controller plugged into this PC to the host, where
+/// it appears as a virtual Xbox controller (see the host's `gamepad` module).
+/// Only while this viewer window is in front, so playing something else on
+/// this PC doesn't also press buttons on the remote one.
+fn controller_loop(tx: UnboundedSender<ClientMessage>) {
+    use std::time::Duration;
+    let mut slot: Option<u32> = None;
+    let mut last_packet: Option<u32> = None;
+    let mut forwarding = false;
+    let mut next_scan = std::time::Instant::now();
+    while !PAD_STOP.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(8));
+        let me = HWND_PTR.load(Ordering::Relaxed);
+        let focused = me != 0 && unsafe { GetForegroundWindow().0 as isize } == me;
+
+        // Looking for a controller is the slow part, so only every second.
+        if slot.is_none() {
+            if std::time::Instant::now() < next_scan {
+                continue;
+            }
+            next_scan = std::time::Instant::now() + Duration::from_secs(1);
+            for i in 0..4u32 {
+                let mut st = XINPUT_STATE::default();
+                if unsafe { XInputGetState(i, &mut st) } == 0 {
+                    slot = Some(i);
+                    last_packet = None;
+                    tracing::info!(slot = i, "controller found");
+                    break;
+                }
+            }
+            if slot.is_none() {
+                continue;
+            }
+        }
+        let i = slot.unwrap();
+        let mut st = XINPUT_STATE::default();
+        if unsafe { XInputGetState(i, &mut st) } != 0 {
+            // Unplugged.
+            tracing::info!(slot = i, "controller removed");
+            slot = None;
+            if forwarding {
+                forwarding = false;
+                let _ = tx.send(ClientMessage::GamepadDisconnect);
+            }
+            continue;
+        }
+        if !focused {
+            // Window lost focus: let the remote controller go.
+            if forwarding {
+                forwarding = false;
+                let _ = tx.send(ClientMessage::GamepadDisconnect);
+            }
+            continue;
+        }
+        if forwarding && last_packet == Some(st.dwPacketNumber) {
+            continue; // nothing changed
+        }
+        forwarding = true;
+        last_packet = Some(st.dwPacketNumber);
+        let g = st.Gamepad;
+        let _ = tx.send(ClientMessage::GamepadState {
+            buttons: g.wButtons.0,
+            left_trigger: g.bLeftTrigger,
+            right_trigger: g.bRightTrigger,
+            thumb_lx: g.sThumbLX,
+            thumb_ly: g.sThumbLY,
+            thumb_rx: g.sThumbRX,
+            thumb_ry: g.sThumbRY,
+        });
+    }
+}
 
 /// The host's cursor-capture state changed (safe from any thread).
 pub fn set_captured(on: bool) {
@@ -114,6 +189,14 @@ pub fn run(state: Arc<ViewerState>) -> anyhow::Result<()> {
             ));
         }
 
+        // Controller forwarding runs on its own thread for the window's life.
+        PAD_STOP.store(false, Ordering::Relaxed);
+        let pad_tx = state.input_tx.clone();
+        std::thread::Builder::new()
+            .name("rc-controller".into())
+            .spawn(move || controller_loop(pad_tx))
+            .ok();
+
         // One Arc ref is handed to the window; reclaimed in WM_DESTROY.
         let raw = Arc::into_raw(state);
         let hwnd = CreateWindowExW(
@@ -145,6 +228,7 @@ pub fn run(state: Arc<ViewerState>) -> anyhow::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        PAD_STOP.store(true, Ordering::Relaxed);
         tracing::info!("viewer message loop exited");
     }
     Ok(())
