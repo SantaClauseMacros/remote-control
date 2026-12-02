@@ -10,7 +10,7 @@ import init, {
 } from './pkg/rc_web.js';
 
 /** This web app's version - compared with the PC app's to say "update the PC". */
-const APP_VERSION = '0.7.4';
+const APP_VERSION = '0.7.5';
 const verLess = (a, b) => {
   const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
   for (let i = 0; i < 3; i++) {
@@ -2410,6 +2410,16 @@ class Viewer {
       const t = e.target;
       if (t && t !== k && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) {
         return; // genuinely typing into a dialog
+      }
+      // A phone or tablet with only an on-screen keyboard: its key codes can't
+      // be trusted (the symbol layers report the number row's code, so "!"
+      // came out as "1"), so every printable character is sent as the
+      // character itself, exactly as the keyboard shows it.
+      if (this.isTouch && !this.hasMouse && e.key && e.key.length === 1
+          && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        if (pressed && !e.repeat) this.conn.send(enc_text(e.key));
+        return;
       }
       const vk = vkFor(e);
       if (!vk) return;
